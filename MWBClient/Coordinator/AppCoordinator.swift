@@ -41,12 +41,15 @@ final class AppCoordinator {
     // MARK: - Subsystem References
 
     private let settings: SettingsStore
+    private let ports: (input: UInt16, listener: UInt16, clipboard: UInt16)
+    private let pasteboardName: NSPasteboard.Name
+    private let capturesInput: Bool
 
     private var networkManager: NetworkManager?
     private var serverListener: ServerListener?
     private var heartbeatService: HeartbeatService?
-    private var clipboardManager: ClipboardManager?
-    private var clipboardChannel: ClipboardChannel?
+    private(set) var clipboardManager: ClipboardManager?
+    private(set) var clipboardChannel: ClipboardChannel?
 
     private let inputCapture = InputCapture()
     private let inputInjection = InputInjection()
@@ -62,11 +65,13 @@ final class AppCoordinator {
 
     // MARK: - Reconnection Tracking
 
-    /// Tracks whether we have completed the first connection and subsystem startup.
-    /// The state observer skips `restartSubsystems()` while this is true, because
-    /// `startServicesAfterConnection()` already handles the initial startup.
-    /// Set to false after the first `.connected` emission is processed.
-    private var isInitialConnection = true
+    private let lifecycle = SubsystemLifecycle()
+    private var sessionGeneration: UInt64 = 0
+    private var serviceGeneration: UInt64 = 0
+    private var isDisconnecting = false
+    private var resumeAfterSleep = false
+    private var sleepCleanupTask: Task<Void, Never>?
+    private var wakeTask: Task<Void, Never>?
 
     // MARK: - State Observation
 
@@ -75,8 +80,17 @@ final class AppCoordinator {
 
     // MARK: - Init
 
-    init(settings: SettingsStore) {
+    init(
+        settings: SettingsStore,
+        ports: (input: UInt16, listener: UInt16, clipboard: UInt16) =
+            (MWBConstants.inputPort, MWBConstants.inputPort, MWBConstants.clipboardPort),
+        pasteboardName: NSPasteboard.Name = .general,
+        capturesInput: Bool = true
+    ) {
         self.settings = settings
+        self.ports = ports
+        self.pasteboardName = pasteboardName
+        self.capturesInput = capturesInput
         MachinePool.shared.syncWithSettings(
             matrixString: settings.machineMatrixString,
             oneRow: settings.matrixOneRow,
@@ -126,15 +140,17 @@ final class AppCoordinator {
     // MARK: - Connect / Disconnect
 
     func connect() {
-        guard connectionState == .disconnected else { return }
+        guard connectionState == .disconnected, !isDisconnecting else { return }
 
+        sessionGeneration &+= 1
+        let epoch = sessionGeneration
         let logIP = settings.windowsIP
         mwbInfo(MWBLog.coordinator, "Connecting to Windows machine at \(logIP):\(MWBConstants.inputPort)")
 
         let host = settings.windowsIP.trimmingCharacters(in: .whitespacesAndNewlines)
         let securityKey = settings.securityKey
         let machineID = MachineID(rawValue: settings.machineID)
-        let port = MWBConstants.inputPort
+        let port = ports.input
         let machineName = settings.machineName
         let screenSize = ScreenInfo.mainScreenSizeUInt16
         // One dedup window across both receive paths: Windows sends every
@@ -160,17 +176,19 @@ final class AppCoordinator {
             machineName: machineName,
             syncText: settings.syncText,
             syncImages: settings.syncImages,
-            syncFiles: settings.syncFiles
+            syncFiles: settings.syncFiles,
+            pasteboardName: pasteboardName
         )
 
         let channel = ClipboardChannel(
             securityKey: securityKey,
             machineID: machineID,
-            machineName: machineName
+            machineName: machineName,
+            port: ports.clipboard
         )
 
         let sl = ServerListener(
-            port: port,
+            port: ports.listener,
             securityKey: securityKey,
             machineID: machineID,
             machineName: machineName,
@@ -185,8 +203,15 @@ final class AppCoordinator {
         clipboardChannel = channel
         serverListener = sl
 
-        // Wire clipboard manager and channel callbacks on actor contexts
-        Task {
+        // --- Edge detector configuration ---
+        edgeDetector.crossingEdge = settings.crossingEdge
+
+        // --- Start input capture ---
+        let captureStarted = capturesInput && inputCapture.start()
+
+        // --- Wire callbacks and start subsystems on actor contexts ---
+        connectTask = Task { [weak self, nm, cm, channel, sl] in
+            guard let self, self.isCurrentSession(nm, generation: epoch) else { return }
             await cm.setSendPacketCallback { [weak nm] packet in
                 await nm?.sendPacket(packet)
             }
@@ -198,28 +223,17 @@ final class AppCoordinator {
                 onReceivedImage: { [weak cm] imageData in
                     await cm?.handleChannelImage(imageData)
                 },
-                onReceivedFile: { [weak self] url, postAction in
-                    await MainActor.run {
-                        self?.handleChannelFile(url: url, postAction: postAction)
-                    }
+                onReceivedFile: { [weak self, weak cm, weak nm] url, postAction in
+                    guard let cm, let nm else { return }
+                    await self?.handleChannelFile(url: url, postAction: postAction, manager: cm, network: nm, generation: epoch)
                 },
-                onConnectionAccepted: {
+                onConnectionAccepted: { [weak self, weak nm] in
                     await MainActor.run {
+                        guard let self, let nm, self.isCurrentSession(nm, generation: epoch) else { return }
                         DragDropManager.shared.resetForChannelAccept()
                     }
                 }
             )
-        }
-
-        // --- Edge detector configuration ---
-        edgeDetector.crossingEdge = settings.crossingEdge
-
-        // --- Start input capture ---
-        let captureStarted = inputCapture.start()
-
-        // --- Wire callbacks and start subsystems on actor contexts ---
-        connectTask = Task { [weak self] in
-            guard let self else { return }
 
             // Wire NetworkManager callbacks
             await nm.setCallbacks(
@@ -234,9 +248,7 @@ final class AppCoordinator {
                     }
                 },
                 onClipboard: { [weak cm] packet in
-                    Task {
-                        await cm?.handleIncomingPacket(packet)
-                    }
+                    await cm?.handleIncomingPacket(packet)
                 },
                 onNextMachine: { [weak self] machineID, x, y in
                     Task { @MainActor [weak self] in
@@ -268,9 +280,7 @@ final class AppCoordinator {
                     }
                 },
                 onClipboard: { [weak cm] packet in
-                    Task {
-                        await cm?.handleIncomingPacket(packet)
-                    }
+                    await cm?.handleIncomingPacket(packet)
                 },
                 onMachineEvent: { [weak self] packet in
                     Task { @MainActor [weak self] in
@@ -279,68 +289,76 @@ final class AppCoordinator {
                 }
             )
 
-            // Connect to Windows machine
+            guard self.isCurrentSession(nm, generation: epoch), !Task.isCancelled else { return }
             await nm.connect()
-
-            // Once connected, start remaining services
-            await self.startServicesAfterConnection(nm: nm, cm: cm, sl: sl)
         }
 
         // Start observing state changes via AsyncStream
-        startObservingState(nm: nm)
+        startObservingState(nm: nm, generation: epoch)
 
         connectionState = .connecting
         isSharingEnabled = captureStarted
 
-        if !captureStarted {
+        if capturesInput && !captureStarted {
             mwbWarning(MWBLog.coordinator, "Input capture not started (accessibility permission may be missing)")
         }
     }
 
     /// Gracefully disconnects from the remote machine, sending a ByeBye signal.
     func disconnect() async {
-        mwbInfo(MWBLog.coordinator, "Disconnecting")
-        
-        // 1. Send ByeBye signal to remote if connected
-        if let nm = networkManager {
-            await nm.sendByeBye()
-            await nm.disconnect()
-        }
-        
-        // 2. Send ByeBye signal to all inbound connections
-        if let sl = serverListener {
-            await sl.sendByeBye()
-            await sl.stop()
-        }
-        
-        // 3. Clean up other subsystems
-        if let hb = heartbeatService { await hb.stop() }
-        if let cm = clipboardManager { await cm.stop() }
-        if let channel = clipboardChannel { await channel.stop() }
+        resumeAfterSleep = false
+        wakeTask?.cancel()
+        wakeTask = nil
+        await tearDownConnection(sendByeBye: true)
+    }
 
-        // 4. Clean up local state
-        errorMessage = nil
+    private func tearDownConnection(sendByeBye: Bool) async {
+        guard !isDisconnecting else { return }
+        isDisconnecting = true
+        sessionGeneration &+= 1
+        serviceGeneration &+= 1
         statePollTask?.cancel()
         statePollTask = nil
         connectTask?.cancel()
         connectTask = nil
+        let nm = networkManager
+        let sl = serverListener
+        let cm = clipboardManager
+        let channel = clipboardChannel
+        let hb = heartbeatService
 
+        mwbInfo(MWBLog.coordinator, "Disconnecting and closing clipboard transfers")
+        // Interrupt a startup that may be awaiting listener readiness. Final
+        // cleanup is still queued after that invalidated startup completes.
+        await cm?.stop()
+        await channel?.stop()
+        await lifecycle.enqueue {
+            await cm?.stop()
+            await channel?.stop()
+            await hb?.stop()
+            if sendByeBye {
+                await nm?.sendByeBye()
+                await sl?.sendByeBye()
+            }
+            await nm?.disconnect()
+            await sl?.stop()
+        }.value
+
+        errorMessage = nil
         networkManager = nil
         serverListener = nil
         heartbeatService = nil
         clipboardManager = nil
         clipboardChannel = nil
-
         inputCapture.stop()
         inputCapture.crossingActive = false
         edgeDetector.reset()
         inputInjection.reset()
-
         isCrossingActive = false
         isSharingEnabled = false
         connectionState = .disconnected
         windowsMachineName = ""
-        isInitialConnection = true
+        isDisconnecting = false
     }
 
     /// Performs a graceful shutdown, sending a ByeBye packet before disconnecting.
@@ -424,202 +442,101 @@ final class AppCoordinator {
         }
     }
 
-    // MARK: - Post-Connection Startup
+    // MARK: - Subsystem Lifecycle
 
-    private func startServicesAfterConnection(
-        nm: NetworkManager,
-        cm: ClipboardManager,
-        sl: ServerListener
-    ) async {
-        // Wait for the connection to reach .connected state
-        while true {
-            guard !Task.isCancelled else { return }
-            let state = await nm.state
-            if state == .connected {
-                break
-            }
-            if state == .disconnected {
-                // Connection failed
-                return
-            }
-            do {
-                try await Task.sleep(nanoseconds: 200_000_000) // 200ms
-            } catch {
-                return
-            }
-        }
+    private func isCurrentSession(_ nm: NetworkManager, generation epoch: UInt64) -> Bool {
+        networkManager === nm && sessionGeneration == epoch && !isDisconnecting && !Task.isCancelled
+    }
 
-        // Extract handshake results
+    private func connectionIsCurrent(_ nm: NetworkManager, generation epoch: UInt64, service: UInt64) async -> Bool {
+        let state = await nm.state
+        return state == .connected && serviceGeneration == service && isCurrentSession(nm, generation: epoch)
+    }
+
+    private func startSubsystems(nm: NetworkManager, generation epoch: UInt64, service: UInt64) async {
+        guard await connectionIsCurrent(nm, generation: epoch, service: service),
+              let cm = clipboardManager, let channel = clipboardChannel, let sl = serverListener else { return }
         let machineID = await nm.machineID
         let connectedName = await nm.connectedMachineName
         let magicHash = await nm.magicHash
+        guard await connectionIsCurrent(nm, generation: epoch, service: service), machineID != .none else { return }
         localMachineID = machineID
         windowsMachineName = connectedName
-        
         updateCrossingEdgeFromMatrix()
-
-        // Update clipboard manager with the adopted machine ID
         await cm.updateIdentity(machineID: machineID, machineName: settings.machineName)
+        await channel.updateIdentity(machineID: machineID, machineName: settings.machineName)
+        await channel.updateRemote(host: settings.windowsIP, name: connectedName)
+        guard await connectionIsCurrent(nm, generation: epoch, service: service) else { return }
 
-        // Create HeartbeatService with proper parameters
         let hb = HeartbeatService(
             machineName: settings.machineName,
             screenWidth: ScreenInfo.mainScreenSizeUInt16.width,
             screenHeight: ScreenInfo.mainScreenSizeUInt16.height,
-            magicHash: magicHash,
-            machineID: machineID,
-            generatedKey: false, // User always provides key via settings
-            settings: settings
-        )
+            magicHash: magicHash, machineID: machineID, generatedKey: false, settings: settings)
         await hb.bind(networkManager: nm)
+        guard await connectionIsCurrent(nm, generation: epoch, service: service) else { return }
         heartbeatService = hb
-
-        // Start heartbeat
         await hb.start()
-
-        // Start clipboard manager
+        guard await connectionIsCurrent(nm, generation: epoch, service: service) else { return }
+        // Inline clipboard and input reception do not wait for the
+        // independent clipboard listener to bind or recover.
+        async let clipboardStartup: Void = channel.start()
         await cm.start()
-
-        // Update and start the clipboard channel (port 15100) with the
-        // adopted identity and the remote's coordinates.
-        if let channel = clipboardChannel {
-            await channel.updateIdentity(machineID: machineID, machineName: settings.machineName)
-            await channel.updateRemote(host: settings.windowsIP, name: connectedName)
-            await channel.start()
-        }
-
-        // Start server listener (so Windows can connect back to us)
+        guard await connectionIsCurrent(nm, generation: epoch, service: service) else { return }
         await sl.start()
-
-        connectionState = .connected
+        await clipboardStartup
+        guard await connectionIsCurrent(nm, generation: epoch, service: service) else { return }
         errorMessage = nil
-        mwbInfo(MWBLog.coordinator, "All services started, connected to \(connectedName)")
+        mwbInfo(MWBLog.coordinator, "Services started after connection to \(connectedName)")
     }
 
-    // MARK: - Subsystem Lifecycle (ReopenSockets Pattern)
-
-    /// Stops all subsystems (HeartbeatService, ClipboardManager, ServerListener,
-    /// ClipboardChannel).
-    /// Called when NetworkManager enters .reconnecting or .disconnected state.
-    private func stopSubsystems() {
-        mwbInfo(MWBLog.coordinator, "Stopping subsystems (ReopenSockets)")
+    private func stopSubsystems() async {
         let hb = heartbeatService
         let cm = clipboardManager
-        let sl = serverListener
         let channel = clipboardChannel
-
-        Task {
-            await hb?.stop()
-            await cm?.stop()
-            await channel?.stop()
-            await sl?.stop()
-        }
-    }
-
-    /// Restarts all subsystems after NetworkManager has reconnected.
-    /// Only called for subsequent connections (not the initial one).
-    /// Recreates HeartbeatService with fresh handshake params from the new connection.
-    private func restartSubsystems(nm: NetworkManager) async {
-        // Only restart if we have valid connection info from the new handshake
-        let machineID = await nm.machineID
-        let magicHash = await nm.magicHash
-        let connectedName = await nm.connectedMachineName
-        guard machineID != .none else {
-            mwbWarning(MWBLog.coordinator, "Skipping subsystem restart: machineID is 0 (handshake may not be complete)")
-            return
-        }
-
-        localMachineID = machineID
-        windowsMachineName = connectedName
-        
-        updateCrossingEdgeFromMatrix()
-
-        // Update clipboard manager with the adopted machine ID
-        await clipboardManager?.updateIdentity(machineID: machineID, machineName: settings.machineName)
-
-        // Recreate HeartbeatService with fresh params from the new connection
-        let hb = HeartbeatService(
-            machineName: settings.machineName,
-            screenWidth: ScreenInfo.mainScreenSizeUInt16.width,
-            screenHeight: ScreenInfo.mainScreenSizeUInt16.height,
-            magicHash: magicHash,
-            machineID: machineID,
-            generatedKey: false,
-            settings: settings
-        )
-        await hb.bind(networkManager: nm)
-        heartbeatService = hb
-        await hb.start()
-
-        // Restart clipboard manager (it will reconnect internally)
-        await clipboardManager?.start()
-
-        // Restart the clipboard channel with the fresh identity
-        if let channel = clipboardChannel {
-            await channel.updateIdentity(machineID: machineID, machineName: settings.machineName)
-            await channel.updateRemote(host: settings.windowsIP, name: connectedName)
-            await channel.start()
-        }
-
-        // Restart server listener
-        await serverListener?.start()
-
-        errorMessage = nil
-        mwbInfo(MWBLog.coordinator, "All services restarted after reconnection to \(connectedName)")
+        let sl = serverListener
+        mwbInfo(MWBLog.coordinator, "Stopping services before reconnection")
+        await cm?.stop()
+        await channel?.stop()
+        await hb?.stop()
+        await sl?.stop()
     }
 
     // MARK: - State Observation
 
-    private func startObservingState(nm: NetworkManager) {
+    private func startObservingState(nm: NetworkManager, generation epoch: UInt64) {
         statePollTask?.cancel()
         statePollTask = Task { [weak self] in
             for await state in await nm.stateStream {
-                guard !Task.isCancelled else { break }
+                guard let self, self.isCurrentSession(nm, generation: epoch) else { break }
                 let name = await nm.connectedMachineName
                 let reason = await nm.failureReason
-
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    self.connectionState = state
-                    if !name.isEmpty {
-                        self.windowsMachineName = name
+                guard self.isCurrentSession(nm, generation: epoch) else { break }
+                self.connectionState = state
+                if !name.isEmpty { self.windowsMachineName = name }
+                if self.isCrossingActive && (state == .reconnecting || state == .disconnected) {
+                    self.isCrossingActive = false
+                    self.inputCapture.crossingActive = false
+                    self.edgeDetector.reset()
+                    self.inputInjection.reset()
+                }
+                if state == .reconnecting || state == .disconnected {
+                    self.serviceGeneration &+= 1
+                    self.errorMessage = self.describeFailureReason(reason)
+                    let cm = self.clipboardManager
+                    let channel = self.clipboardChannel
+                    await cm?.stop()
+                    await channel?.stop()
+                    guard self.isCurrentSession(nm, generation: epoch) else { break }
+                    self.lifecycle.enqueue { [weak self] in
+                        guard let self, self.isCurrentSession(nm, generation: epoch) else { return }
+                        await self.stopSubsystems()
                     }
-                    // Safety: release input capture if connection lost during crossing
-                    if self.isCrossingActive && (state == .reconnecting || state == .disconnected) {
-                        mwbWarning(MWBLog.coordinator, "Connection lost during edge crossing, releasing input capture")
-                        self.isCrossingActive = false
-                        self.inputCapture.crossingActive = false
-                        self.edgeDetector.reset()
-                        self.inputInjection.reset()
-                    }
-                    // Propagate error messages from NetworkManager
-                    if case .reconnecting = state {
-                        self.errorMessage = self.describeFailureReason(reason)
-                    } else if case .disconnected = state, case .none = reason {
-                        self.errorMessage = nil
-                    } else if case .disconnected = state {
-                        self.errorMessage = self.describeFailureReason(reason)
-                    } else if case .connected = state {
-                        self.errorMessage = nil
-                    }
-
-                    // ReopenSockets pattern: stop all subsystems on disconnect/reconnecting
-                    if state == .reconnecting || state == .disconnected {
-                        self.stopSubsystems()
-                    }
-
-                    // Restart subsystems when connection is restored (reconnection only)
-                    if state == .connected && !self.isInitialConnection {
-                        Task {
-                            await self.restartSubsystems(nm: nm)
-                        }
-                    }
-
-                    // After the first .connected is emitted by the state observer,
-                    // mark initial connection as complete so future .connected events
-                    // trigger the reconnection path.
-                    if state == .connected && self.isInitialConnection {
-                        self.isInitialConnection = false
+                } else if state == .connected {
+                    self.serviceGeneration &+= 1
+                    let service = self.serviceGeneration
+                    self.lifecycle.enqueue { [weak self] in
+                        await self?.startSubsystems(nm: nm, generation: epoch, service: service)
                     }
                 }
             }
@@ -875,12 +792,13 @@ final class AppCoordinator {
 
     /// A file received over the clipboard channel: put it on the pasteboard
     /// and, for desktop drops, reveal it in Finder.
-    private func handleChannelFile(url: URL, postAction: ClipboardPostAction) {
-        guard let cm = clipboardManager else { return }
-        Task {
-            await cm.writeFileToPasteboard(url)
-        }
-
+    private func handleChannelFile(
+        url: URL, postAction: ClipboardPostAction, manager: ClipboardManager,
+        network: NetworkManager, generation epoch: UInt64
+    ) async {
+        guard isCurrentSession(network, generation: epoch) else { return }
+        await manager.writeFileToPasteboard(url)
+        guard isCurrentSession(network, generation: epoch) else { return }
         if postAction == .desktop {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
@@ -898,14 +816,34 @@ final class AppCoordinator {
 
     // MARK: - Sleep / Wake
 
-    func handleSleep() async {
+    func handleSleep() {
+        // Record intent synchronously in the OS notification callback; the
+        // machine can suspend before an unstructured cleanup task starts.
+        guard sleepCleanupTask == nil else { return }
+        resumeAfterSleep = networkManager != nil && connectionState != .disconnected && !isDisconnecting
+        wakeTask?.cancel()
+        wakeTask = nil
         mwbInfo(MWBLog.coordinator, "OS Sleep detected, tearing down sockets")
-        await disconnect()
+        sleepCleanupTask = Task { [weak self] in
+            // Sleeping sockets must be closed without waiting to deliver ByeBye.
+            await self?.tearDownConnection(sendByeBye: false)
+            self?.sleepCleanupTask = nil
+        }
     }
 
     func handleWake() {
-        mwbInfo(MWBLog.network, "OS Wake detected, scheduling reconnect")
-        connect()
+        guard wakeTask == nil else { return }
+        let cleanup = sleepCleanupTask
+        mwbInfo(MWBLog.coordinator, "OS Wake detected, waiting for socket cleanup")
+        wakeTask = Task { [weak self] in
+            await cleanup?.value
+            guard let self, !Task.isCancelled else { return }
+            self.sleepCleanupTask = nil
+            self.wakeTask = nil
+            guard self.resumeAfterSleep else { return }
+            self.resumeAfterSleep = false
+            self.connect()
+        }
     }
 
     // MARK: - Forwarding to Remote

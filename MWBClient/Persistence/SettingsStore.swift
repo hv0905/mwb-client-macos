@@ -103,6 +103,8 @@ enum CachedSettings {
 @Observable
 final class SettingsStore {
 
+    private let defaults: UserDefaults
+
     // MARK: - Connection Settings
 
     /// IPv4 address of the Windows machine running Mouse Without Borders.
@@ -110,7 +112,7 @@ final class SettingsStore {
         didSet {
             let trimmed = windowsIP.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed != windowsIP { windowsIP = trimmed }
-            else { UserDefaults.standard.set(windowsIP, forKey: SettingsKey.windowsIP) }
+            else { defaults.set(windowsIP, forKey: SettingsKey.windowsIP) }
         }
     }
 
@@ -119,7 +121,7 @@ final class SettingsStore {
         didSet {
             let trimmed = securityKey.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed != securityKey { securityKey = trimmed }
-            else { UserDefaults.standard.set(securityKey, forKey: SettingsKey.securityKey) }
+            else { defaults.set(securityKey, forKey: SettingsKey.securityKey) }
         }
     }
 
@@ -127,34 +129,34 @@ final class SettingsStore {
 
     /// Whether to sync plain text clipboard content.
     var syncText: Bool {
-        didSet { UserDefaults.standard.set(syncText, forKey: SettingsKey.syncText) }
+        didSet { defaults.set(syncText, forKey: SettingsKey.syncText) }
     }
 
     /// Whether to sync image clipboard content.
     var syncImages: Bool {
-        didSet { UserDefaults.standard.set(syncImages, forKey: SettingsKey.syncImages) }
+        didSet { defaults.set(syncImages, forKey: SettingsKey.syncImages) }
     }
 
     /// Whether to sync file clipboard content.
     var syncFiles: Bool {
-        didSet { UserDefaults.standard.set(syncFiles, forKey: SettingsKey.syncFiles) }
+        didSet { defaults.set(syncFiles, forKey: SettingsKey.syncFiles) }
     }
 
     // MARK: - General Settings
 
     /// Whether to launch MWB Client automatically at login.
     var startAtLogin: Bool {
-        didSet { UserDefaults.standard.set(startAtLogin, forKey: SettingsKey.startAtLogin) }
+        didSet { defaults.set(startAtLogin, forKey: SettingsKey.startAtLogin) }
     }
 
     /// Whether to automatically connect when the app launches.
     var autoConnect: Bool {
-        didSet { UserDefaults.standard.set(autoConnect, forKey: SettingsKey.autoConnect) }
+        didSet { defaults.set(autoConnect, forKey: SettingsKey.autoConnect) }
     }
 
     /// Whether to show the menu bar tray icon.
     var showInMenuBar: Bool {
-        didSet { UserDefaults.standard.set(showInMenuBar, forKey: SettingsKey.showInMenuBar) }
+        didSet { defaults.set(showInMenuBar, forKey: SettingsKey.showInMenuBar) }
     }
 
     /// The screen edge that triggers cursor crossing to the remote machine.
@@ -162,75 +164,75 @@ final class SettingsStore {
     /// Stored as a raw string in UserDefaults for compatibility with the
     /// ``CrossingEdge`` enum.
     var crossingEdge: CrossingEdge {
-        didSet { UserDefaults.standard.set(crossingEdge.rawValue, forKey: SettingsKey.crossingEdge) }
+        didSet { defaults.set(crossingEdge.rawValue, forKey: SettingsKey.crossingEdge) }
     }
 
     /// Human-readable name shown to the remote machine.
     var machineName: String {
-        didSet { UserDefaults.standard.set(machineName, forKey: SettingsKey.machineName) }
+        didSet { defaults.set(machineName, forKey: SettingsKey.machineName) }
     }
 
     /// Unique 32-bit ID for this machine.
     var machineID: UInt32 {
-        didSet { UserDefaults.standard.set(Int(machineID), forKey: SettingsKey.machineID) }
+        didSet { defaults.set(Int(machineID), forKey: SettingsKey.machineID) }
     }
 
     /// Whether to hide the dock icon (runs as an accessory app).
     var hideDockIcon: Bool {
-        didSet { UserDefaults.standard.set(hideDockIcon, forKey: SettingsKey.hideDockIcon) }
+        didSet { defaults.set(hideDockIcon, forKey: SettingsKey.hideDockIcon) }
     }
 
     /// Whether to only allow connections from the same subnet.
     var sameSubnetOnly: Bool {
-        didSet { UserDefaults.standard.set(sameSubnetOnly, forKey: SettingsKey.sameSubnetOnly) }
+        didSet { defaults.set(sameSubnetOnly, forKey: SettingsKey.sameSubnetOnly) }
     }
 
     /// Whether to perform reverse DNS validation on the remote IP.
     var validateRemoteIP: Bool {
-        didSet { UserDefaults.standard.set(validateRemoteIP, forKey: SettingsKey.validateRemoteIP) }
+        didSet { defaults.set(validateRemoteIP, forKey: SettingsKey.validateRemoteIP) }
     }
 
     /// Whether to send Awake packets to prevent the remote screen from sleeping.
     var blockScreenSaver: Bool {
-        didSet { UserDefaults.standard.set(blockScreenSaver, forKey: SettingsKey.blockScreenSaver) }
+        didSet { defaults.set(blockScreenSaver, forKey: SettingsKey.blockScreenSaver) }
     }
 
     // MARK: - Machine Matrix Settings
 
     /// Comma-separated list of machine names in the matrix (max 4).
     var machineMatrixString: String {
-        didSet { UserDefaults.standard.set(machineMatrixString, forKey: SettingsKey.machineMatrixString) }
+        didSet { defaults.set(machineMatrixString, forKey: SettingsKey.machineMatrixString) }
     }
 
     /// Whether the matrix is one row (1x4) instead of two rows (2x2).
     var matrixOneRow: Bool {
-        didSet { UserDefaults.standard.set(matrixOneRow, forKey: SettingsKey.matrixOneRow) }
+        didSet { defaults.set(matrixOneRow, forKey: SettingsKey.matrixOneRow) }
     }
 
     /// Whether the mouse wraps around the screen edges.
     var matrixCircle: Bool {
-        didSet { UserDefaults.standard.set(matrixCircle, forKey: SettingsKey.matrixCircle) }
+        didSet { defaults.set(matrixCircle, forKey: SettingsKey.matrixCircle) }
     }
 
     // MARK: - Advanced Mouse Settings
 
     var moveMouseRelatively: Bool {
         didSet {
-            UserDefaults.standard.set(moveMouseRelatively, forKey: SettingsKey.moveMouseRelatively)
+            defaults.set(moveMouseRelatively, forKey: SettingsKey.moveMouseRelatively)
             CachedSettings.moveMouseRelatively = moveMouseRelatively
         }
     }
 
     var blockMouseAtCorners: Bool {
         didSet {
-            UserDefaults.standard.set(blockMouseAtCorners, forKey: SettingsKey.blockMouseAtCorners)
+            defaults.set(blockMouseAtCorners, forKey: SettingsKey.blockMouseAtCorners)
             CachedSettings.blockMouseAtCorners = blockMouseAtCorners
         }
     }
 
     var hideMouseAtScreenEdge: Bool {
         didSet {
-            UserDefaults.standard.set(hideMouseAtScreenEdge, forKey: SettingsKey.hideMouseAtScreenEdge)
+            defaults.set(hideMouseAtScreenEdge, forKey: SettingsKey.hideMouseAtScreenEdge)
             CachedSettings.hideMouseAtScreenEdge = hideMouseAtScreenEdge
         }
     }
@@ -238,27 +240,27 @@ final class SettingsStore {
     /// Swap the Option and Command keys, for keyboards laid out Ctrl-Win-Alt
     /// (Windows order) instead of Ctrl-Opt-Cmd (Mac order).
     var swapOptionCommand: Bool {
-        didSet { UserDefaults.standard.set(swapOptionCommand, forKey: SettingsKey.swapOptionCommand) }
+        didSet { defaults.set(swapOptionCommand, forKey: SettingsKey.swapOptionCommand) }
     }
 
     /// Invert the direction of scroll events injected from the remote machine.
     /// Mac-local scrolling is unaffected.
     var invertRemoteScroll: Bool {
         didSet {
-            UserDefaults.standard.set(invertRemoteScroll, forKey: SettingsKey.invertRemoteScroll)
+            defaults.set(invertRemoteScroll, forKey: SettingsKey.invertRemoteScroll)
             CachedSettings.invertRemoteScroll = invertRemoteScroll
         }
     }
 
     var disableEasyMouseInFullscreen: Bool {
-        didSet { UserDefaults.standard.set(disableEasyMouseInFullscreen, forKey: SettingsKey.disableEasyMouseInFullscreen) }
+        didSet { defaults.set(disableEasyMouseInFullscreen, forKey: SettingsKey.disableEasyMouseInFullscreen) }
     }
 
     /// Multiplier applied to scroll events injected from the remote machine.
     /// 1.0 = Windows default (3 lines per wheel notch). Mac-local scrolling unaffected.
     var scrollMultiplier: Double {
         didSet {
-            UserDefaults.standard.set(scrollMultiplier, forKey: SettingsKey.scrollMultiplier)
+            defaults.set(scrollMultiplier, forKey: SettingsKey.scrollMultiplier)
             CachedSettings.scrollMultiplier = scrollMultiplier
         }
     }
@@ -269,21 +271,21 @@ final class SettingsStore {
     /// Off by default; intended for diagnosing connection and protocol issues.
     var debugLogging: Bool {
         didSet {
-            UserDefaults.standard.set(debugLogging, forKey: SettingsKey.debugLogging)
+            defaults.set(debugLogging, forKey: SettingsKey.debugLogging)
             CachedSettings.debugLogging = debugLogging
         }
     }
 
     var checkForUpdates: Bool {
-        didSet { UserDefaults.standard.set(checkForUpdates, forKey: SettingsKey.checkForUpdates) }
+        didSet { defaults.set(checkForUpdates, forKey: SettingsKey.checkForUpdates) }
     }
 
     // MARK: - Init
 
     /// Creates a settings store, loading persisted values from UserDefaults
     /// or falling back to defaults.
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
 
         self.windowsIP = defaults.string(forKey: SettingsKey.windowsIP) ?? ""
         self.securityKey = defaults.string(forKey: SettingsKey.securityKey) ?? ""

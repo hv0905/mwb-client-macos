@@ -97,7 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   @objc private func handleSleep() {
     guard let coordinator = Self.sharedCoordinator else { return }
-    Task { await coordinator.handleSleep() }
+    coordinator.handleSleep()
   }
 
   @objc private func handleWake() {

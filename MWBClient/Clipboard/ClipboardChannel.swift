@@ -44,6 +44,7 @@ actor ClipboardChannel {
 
     enum ChannelError: Error, LocalizedError {
         case cancelled
+        case timedOut
         case handshakeFailed(String)
         case badHeader
         case shortRead(received: Int64, expected: Int64)
@@ -53,6 +54,8 @@ actor ClipboardChannel {
             switch self {
             case .cancelled:
                 return "connection cancelled"
+            case .timedOut:
+                return "clipboard connection timed out"
             case .handshakeFailed(let why):
                 return "handshake failed: \(why)"
             case .badHeader:
@@ -105,11 +108,22 @@ actor ClipboardChannel {
 
     private var listener: NWListener?
     private(set) var isListening = false
-    private var connectionTasks: [Task<Void, Never>] = []
+    private var transfers: [UUID: (connection: ClipboardTransport, task: Task<Void, Never>)] = [:]
+    var activeConnectionCount: Int { transfers.count }
+    private var generation: UInt64 = 0
+    private var isStopped = false
+    private var wantsListening = false
+    private(set) var listenerID: UUID?
+    private var listenerStartup: ClipboardNetworkOperation<Void>?
+    private var retryTask: Task<Void, Never>?
+    private var retryAttempt = 0
+    private let ioTimeout: TimeInterval
+    private let retryDelays: [TimeInterval]
+    private let receivedDirectory: URL?
 
     /// Guards concurrent inbound transfers (the reference rejects a second
     /// concurrent receive with `ExecuteClipboardReceive`).
-    private var isTransferring = false
+    private var receivingTransferID: UUID?
 
     /// Large clipboard data staged by ``ClipboardManager``.
     private(set) var pendingData: PendingData?
@@ -146,12 +160,19 @@ actor ClipboardChannel {
         securityKey: String,
         machineID: MachineID,
         machineName: String,
-        port: UInt16 = MWBConstants.clipboardPort
+        port: UInt16 = MWBConstants.clipboardPort,
+        ioTimeout: TimeInterval = 30,
+        retryDelays: [TimeInterval] = [1, 2, 4, 8, 15],
+        receivedDirectory: URL? = nil
     ) {
         self.securityKey = securityKey
         self.machineID = machineID
         self.machineName = machineName
         self.port = port
+        self.ioTimeout = ioTimeout
+        precondition(!retryDelays.isEmpty)
+        self.retryDelays = retryDelays
+        self.receivedDirectory = receivedDirectory
     }
 
     // MARK: - Identity updates
@@ -175,6 +196,7 @@ actor ClipboardChannel {
     /// only redirect the NEXT transfer (latest copy wins), never truncate or
     /// corrupt the one on the wire.
     func setPendingData(_ data: PendingData?) {
+        guard !Task.isCancelled else { return }
         pendingData = data
     }
 
@@ -185,98 +207,132 @@ actor ClipboardChannel {
     // MARK: - Listener lifecycle
 
     func start() async {
-        guard !isListening else { return }
+        guard !wantsListening else { return }
+        wantsListening = true
+        isStopped = false
+        await startListener()
+    }
 
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-
-        let parameters = NWParameters(tls: nil, tcp: Self.makeTCPOptions())
-
+    private func startListener() async {
+        guard wantsListening, listener == nil, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let newListener: NWListener
         do {
-            listener = try NWListener(using: parameters, on: nwPort)
+            newListener = try NWListener(
+                using: NWParameters(tls: nil, tcp: Self.makeTCPOptions()), on: nwPort)
         } catch {
-            // Port already in use: keep inline clipboard sync working, only
-            // the large-data/file channel is disabled.
-            mwbError(MWBLog.clipboard, "Clipboard channel: cannot listen on port \(port): \(error.localizedDescription)")
+            mwbWarning(MWBLog.clipboard, "Clipboard listener creation failed: \(error.localizedDescription)")
+            scheduleListenerRetry()
             return
         }
 
-        guard let listener else { return }
-
-        listener.newConnectionHandler = { [weak self] connection in
+        let id = UUID()
+        let startup = ClipboardNetworkOperation<Void>()
+        listener = newListener
+        listenerID = id
+        listenerStartup = startup
+        newListener.newConnectionHandler = { [weak self] connection in
             Task { [weak self] in
-                await self?.handleAcceptedConnection(connection)
+                guard let self else { connection.cancel(); return }
+                await self.handleAcceptedConnection(connection, listenerID: id)
             }
         }
-
-        // Wait until the listener is ready (or has failed) so callers can
-        // rely on `isListening` / `listeningPort` right after start().
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let flag = ResumeOnce()
-            listener.stateUpdateHandler = { [weak self] newState in
-                Task { [weak self] in
-                    await self?.handleListenerState(newState)
-                    guard !flag.fired else { return }
-                    switch newState {
-                    case .ready, .failed, .cancelled:
-                        flag.fired = true
-                        continuation.resume()
-                    default:
-                        break
-                    }
-                }
+        newListener.stateUpdateHandler = { [weak self] state in
+            Task { [weak self] in
+                await self?.handleListenerState(state, listenerID: id)
             }
-            listener.start(queue: .global(qos: .userInitiated))
         }
-
-        if isListening {
-            mwbInfo(MWBLog.clipboard, "Clipboard channel listening on port \(listeningPort.map(String.init) ?? String(port))")
+        do {
+            try await startup.run(timeout: ioTimeout, cancel: { newListener.cancel() }) { _ in
+                newListener.start(queue: .global(qos: .userInitiated))
+            }
+        } catch {
+            // A timeout/cancellation may finish before the state callback.
+            guard listenerID == id else { return }
+            mwbWarning(MWBLog.clipboard, "Clipboard listener startup ended: \(error.localizedDescription)")
+            retireListener()
+            scheduleListenerRetry()
         }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
-        isListening = false
-        for task in connectionTasks {
-            task.cancel()
+        wantsListening = false
+        isStopped = true
+        generation &+= 1
+        retryTask?.cancel()
+        retryTask = nil
+        retryAttempt = 0
+        retireListener()
+        let active = Array(transfers.values)
+        transfers.removeAll()
+        for transfer in active {
+            transfer.connection.cancel()
+            transfer.task.cancel()
         }
-        connectionTasks.removeAll()
         pendingData = nil
         pendingDragFile = nil
-        isTransferring = false
+        receivingTransferID = nil
+        mwbInfo(MWBLog.clipboard, "Clipboard channel stopped; closed \(active.count) transfers")
     }
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func retireListener() {
+        let oldListener = listener
+        listener = nil
+        listenerID = nil
+        isListening = false
+        listeningPort = nil
+        listenerStartup?.finish(.failure(ChannelError.cancelled))
+        listenerStartup = nil
+        oldListener?.cancel()
+    }
+
+    // The listener identity also protects a fresh listener from delayed
+    // .cancelled/.failed callbacks belonging to a previous bind attempt.
+    func handleListenerState(_ state: NWListener.State, listenerID id: UUID) {
+        guard wantsListening, listenerID == id else { return }
         switch state {
         case .ready:
             isListening = true
-            if let bound = listener?.port?.rawValue {
-                listeningPort = bound
-            }
+            listeningPort = listener?.port?.rawValue
+            retryAttempt = 0
+            listenerStartup?.finish(.success(()))
+            listenerStartup = nil
+            mwbInfo(MWBLog.clipboard, "Clipboard channel listening on port \(listeningPort.map(String.init) ?? String(port))")
         case .failed(let error):
-            isListening = false
-            mwbError(MWBLog.clipboard, "Clipboard channel listener failed: \(error.localizedDescription)")
+            mwbWarning(MWBLog.clipboard, "Clipboard listener failed: \(error.localizedDescription)")
+            retireListener()
+            scheduleListenerRetry()
         case .cancelled:
-            isListening = false
+            retireListener()
+            scheduleListenerRetry()
         default:
             break
         }
     }
 
+    private func scheduleListenerRetry() {
+        guard wantsListening, retryTask == nil else { return }
+        let delay = retryDelays[min(retryAttempt, retryDelays.count - 1)]
+        retryAttempt += 1
+        let epoch = generation
+        mwbInfo(MWBLog.clipboard, "Retrying clipboard listener in \(delay)s")
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            await self?.retryListener(generation: epoch)
+        }
+    }
+
+    private func retryListener(generation epoch: UInt64) async {
+        guard generation == epoch, wantsListening, !Task.isCancelled else { return }
+        retryTask = nil
+        await startListener()
+    }
+
     // MARK: - Inbound connections (Mac serves or receives)
 
-    private func handleAcceptedConnection(_ connection: NWConnection) {
-        // Reset drag & drop state, mirroring the reference accept path.
-        let reset = onConnectionAccepted
-        let task = Task { [weak self] in
-            await reset?()
-            await self?.runConnection(
-                connection,
-                ourType: PackageType.clipboardPush.rawValue,
-                postAction: .other,
-                role: .server)
-        }
-        connectionTasks.append(task)
+    private func handleAcceptedConnection(_ connection: NWConnection, listenerID id: UUID) {
+        guard wantsListening, listenerID == id else { connection.cancel(); return }
+        _ = beginTransfer(connection, ourType: PackageType.clipboardPush.rawValue, postAction: .other, role: .server)
     }
 
     /// Who drives the transfer on a clipboard-channel connection. The
@@ -315,48 +371,64 @@ actor ClipboardChannel {
     }
 
     private func runOutboundConnection(ourType: UInt8, postAction: ClipboardPostAction, role: TransferRole) async {
-        guard !remoteHost.isEmpty else {
-            mwbWarning(MWBLog.clipboard, "Clipboard channel: no remote host, skipping \(ourType == PackageType.clipboard.rawValue ? "pull" : "push")")
-            return
-        }
-
+        guard !isStopped, !remoteHost.isEmpty, !Task.isCancelled else { return }
         let connection = NWConnection(
             host: NWEndpoint.Host(remoteHost),
             port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(rawValue: MWBConstants.clipboardPort)!,
-            using: NWParameters(tls: nil, tcp: Self.makeTCPOptions())
-        )
-
-        connection.start(queue: .global(qos: .userInitiated))
-        defer { connection.cancel() }
-
-        do {
-            try await Self.waitForReady(connection)
-            let weServed = try await runHandshakeAndTransfer(
-                connection, ourType: ourType, postAction: postAction, role: role)
-            if weServed {
-                // We sent the data: wait for the peer's close so everything
-                // is delivered before cancel() (reference Socket.Close(10)
-                // linger semantics).
-                await waitForPeerClose(connection, timeout: Self.closeTimeout)
-            }
-        } catch {
-            mwbWarning(MWBLog.clipboard, "Clipboard channel outbound failed: \(error.localizedDescription)")
+            using: NWParameters(tls: nil, tcp: Self.makeTCPOptions()))
+        let transfer = beginTransfer(connection, ourType: ourType, postAction: postAction, role: role)
+        await withTaskCancellationHandler {
+            await transfer.task.value
+        } onCancel: {
+            transfer.connection.cancel()
+            transfer.task.cancel()
         }
     }
 
-    // MARK: - Connection handling
+    private func beginTransfer(
+        _ connection: NWConnection, ourType: UInt8, postAction: ClipboardPostAction, role: TransferRole
+    ) -> (connection: ClipboardTransport, task: Task<Void, Never>) {
+        let transport = ClipboardTransport(connection, generation: generation, timeout: ioTimeout)
+        let task = Task { [weak self] in
+            guard let self else { transport.cancel(); return }
+            await self.runConnection(transport, ourType: ourType, postAction: postAction, role: role)
+        }
+        let transfer = (connection: transport, task: task)
+        transfers[transport.id] = transfer
+        return transfer
+    }
 
-    private func runConnection(_ connection: NWConnection, ourType: UInt8, postAction: ClipboardPostAction, role: TransferRole) async {
-        connection.start(queue: .global(qos: .userInitiated))
-        defer { connection.cancel() }
+    private func checkCurrent(_ connection: ClipboardTransport) throws {
+        try Task.checkCancellation()
+        guard !isStopped, connection.generation == generation, transfers[connection.id] != nil else {
+            throw ChannelError.cancelled
+        }
+    }
+
+    private func runConnection(
+        _ connection: ClipboardTransport, ourType: UInt8, postAction: ClipboardPostAction, role: TransferRole
+    ) async {
+        defer {
+            connection.cancel()
+            transfers.removeValue(forKey: connection.id)
+        }
         do {
+            try checkCurrent(connection)
+            if role == .server {
+                await onConnectionAccepted?()
+                try checkCurrent(connection)
+            }
+            try await connection.start()
+            try checkCurrent(connection)
             let weServed = try await runHandshakeAndTransfer(
                 connection, ourType: ourType, postAction: postAction, role: role)
             if weServed {
                 await waitForPeerClose(connection, timeout: Self.closeTimeout)
             }
+        } catch is CancellationError {
+            mwbDebug(MWBLog.clipboard, "Clipboard transfer cancelled")
         } catch {
-            mwbWarning(MWBLog.clipboard, "Clipboard channel connection failed: \(error.localizedDescription)")
+            mwbWarning(MWBLog.clipboard, "Clipboard transfer ended: \(error.localizedDescription)")
         }
     }
 
@@ -364,13 +436,14 @@ actor ClipboardChannel {
     /// the data (the caller then waits for the peer's close before
     /// cancelling).
     private func runHandshakeAndTransfer(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         ourType: UInt8,
         postAction: ClipboardPostAction,
         role: TransferRole
     ) async throws -> Bool {
         let crypto = MWBCrypto(securityKey: securityKey)
         let peer = try await handshake(connection, crypto: crypto, ourType: ourType, postAction: postAction)
+        try checkCurrent(connection)
 
         switch role {
         case .pusher:
@@ -396,35 +469,18 @@ actor ClipboardChannel {
     /// Waits until the peer closes the connection (EOF) or `timeout`
     /// elapses. Senders use this so their final message is fully delivered
     /// before the connection is cancelled.
-    private func waitForPeerClose(_ connection: NWConnection, timeout: TimeInterval) async {
-        let once = OnceFlag()
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let timeoutTask = Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if once.fire() {
-                    continuation.resume()
-                }
-            }
-            Task {
-                defer { timeoutTask.cancel() }
-                while true {
-                    do {
-                        guard
-                            let data = try await connection.receive(
-                                minimumIncompleteLength: 1,
-                                maximumLength: Self.chunkSize),
-                            !data.isEmpty
-                        else {
-                            break
-                        }
-                    } catch {
-                        break
-                    }
-                }
-                if once.fire() {
-                    continuation.resume()
-                }
-            }
+    private func waitForPeerClose(_ connection: ClipboardTransport, timeout: TimeInterval) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
+        while !Task.isCancelled {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { break }
+            let components = remaining.components
+            let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
+            do {
+                guard let data = try await connection.receive(
+                    minimumIncompleteLength: 1, maximumLength: Self.chunkSize, timeout: seconds),
+                    !data.isEmpty else { break }
+            } catch { break }
         }
     }
 
@@ -438,7 +494,7 @@ actor ClipboardChannel {
     /// The peer's `Type` decides the transfer direction: `ClipboardPush` (79)
     /// means the peer sends data, `Clipboard` (69) means the peer wants ours.
     private func handshake(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         crypto: MWBCrypto,
         ourType: UInt8,
         postAction: ClipboardPostAction
@@ -464,36 +520,15 @@ actor ClipboardChannel {
 
         // 3. Receive the peer's 32-byte cleartext salt+IV stream header
         //    (PowerToys v0.101.2211+: Encryption.GetDecryptedStream).
-        guard
-            let peerStreamHeader = try await connection.receive(
-                minimumIncompleteLength: MWBConstants.streamHeaderSize,
-                maximumLength: MWBConstants.streamHeaderSize),
-            peerStreamHeader.count == MWBConstants.streamHeaderSize
-        else {
-            throw ChannelError.handshakeFailed("short encryption header")
-        }
+        let peerStreamHeader = try await receiveExactly(connection, count: MWBConstants.streamHeaderSize)
         crypto.processInboundHeader(peerStreamHeader)
 
         // 4. Receive the peer's random block (discarded).
-        guard
-            let peerNoise = try await connection.receive(
-                minimumIncompleteLength: MWBConstants.noiseSize,
-                maximumLength: MWBConstants.noiseSize),
-            peerNoise.count == MWBConstants.noiseSize
-        else {
-            throw ChannelError.handshakeFailed("short noise block")
-        }
+        let peerNoise = try await receiveExactly(connection, count: MWBConstants.noiseSize)
         _ = crypto.decrypt(peerNoise)
 
         // 5. Receive the peer's header packet.
-        guard
-            let peerHeader = try await connection.receive(
-                minimumIncompleteLength: MWBConstants.bigPacketSize,
-                maximumLength: MWBConstants.bigPacketSize),
-            peerHeader.count == MWBConstants.bigPacketSize
-        else {
-            throw ChannelError.handshakeFailed("short header packet")
-        }
+        let peerHeader = try await receiveExactly(connection, count: MWBConstants.bigPacketSize)
         let peer = MWBPacket(rawData: crypto.decrypt(peerHeader))
 
         guard peer.type == PackageType.clipboard.rawValue || peer.type == PackageType.clipboardPush.rawValue else {
@@ -517,7 +552,7 @@ actor ClipboardChannel {
     /// (the caller should wait for the peer's close); false when the
     /// connection should be closed immediately (nothing staged — the
     /// reference closes the socket without a header in that case).
-    private func serveTransfer(_ connection: NWConnection, crypto: MWBCrypto) async throws -> Bool {
+    private func serveTransfer(_ connection: ClipboardTransport, crypto: MWBCrypto) async throws -> Bool {
         // An in-progress drag file takes precedence (reference checks
         // Clipboard.LastDragDropFile before LastClipboardData).
         if let dragPath = pendingDragFile {
@@ -564,7 +599,7 @@ actor ClipboardChannel {
     /// Serves a file from disk, streaming it in chunks. Mirrors the reference
     /// `SendClipboardData` file branch, including the not-found / directory /
     /// too-big header fallbacks.
-    private func serveFile(_ connection: NWConnection, crypto: MWBCrypto, path: String) async throws {
+    private func serveFile(_ connection: ClipboardTransport, crypto: MWBCrypto, path: String) async throws {
         let attributes = try? FileManager.default.attributesOfItem(atPath: path)
         let fileType = attributes?[.type] as? FileAttributeType
 
@@ -625,7 +660,7 @@ actor ClipboardChannel {
 
     /// Sends the final body block, zero-padded to a 32-byte multiple.
     private func sendPaddedFinal(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         crypto: MWBCrypto,
         block: inout Data
     ) async throws {
@@ -640,16 +675,18 @@ actor ClipboardChannel {
     // MARK: - Receiving (Mac receives)
 
     private func receiveTransfer(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         crypto: MWBCrypto,
         postAction: ClipboardPostAction
     ) async throws {
-        guard !isTransferring else {
+        guard receivingTransferID == nil else {
             mwbInfo(MWBLog.clipboard, "Clipboard channel: rejecting transfer, another one is active")
             return
         }
-        isTransferring = true
-        defer { isTransferring = false }
+        receivingTransferID = connection.id
+        defer {
+            if receivingTransferID == connection.id { receivingTransferID = nil }
+        }
 
         let headerPlain = crypto.decrypt(try await receiveExactly(connection, count: Self.headerSize))
         guard let header = Self.parseHeader(headerPlain) else {
@@ -662,15 +699,18 @@ actor ClipboardChannel {
         let lowercased = name.lowercased()
         if lowercased.hasPrefix("image") {
             let data = try await receiveBody(connection, crypto: crypto, size: size)
+            try checkCurrent(connection)
             await onReceivedImage?(data)
             mwbInfo(MWBLog.clipboard, "Clipboard channel: received image (\(data.count) bytes)")
         } else if lowercased.hasPrefix("text") {
             let data = try await receiveBody(connection, crypto: crypto, size: size)
             let decoded = ClipboardCodec.decodeTextPayload(ClipboardCodec.decompressData(data))
+            try checkCurrent(connection)
             await onReceivedText?(decoded)
             mwbInfo(MWBLog.clipboard, "Clipboard channel: received text")
         } else if size > 0 {
             let url = try await receiveFile(connection, crypto: crypto, size: size, name: name, postAction: postAction)
+            try checkCurrent(connection)
             await onReceivedFile?(url, postAction)
         } else {
             // size == 0: the peer reported an error in the header name.
@@ -687,7 +727,7 @@ actor ClipboardChannel {
     /// `.desktop` → `~/Desktop/MouseWithoutBorders/<name>`,
     /// otherwise `~/Library/Application Support/MWBClient/Received/<name>`.
     private func receiveFile(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         crypto: MWBCrypto,
         size: Int64,
         name: String,
@@ -699,7 +739,7 @@ actor ClipboardChannel {
             folder = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Desktop/MouseWithoutBorders", isDirectory: true)
         } else {
-            folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            folder = receivedDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("MWBClient/Received", isDirectory: true)
         }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -718,6 +758,7 @@ actor ClipboardChannel {
             try handle.write(contentsOf: chunk)
         }
 
+        try checkCurrent(connection)
         if FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.removeItem(at: destination)
         }
@@ -776,7 +817,7 @@ actor ClipboardChannel {
     }
 
     private func sendHeader(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         crypto: MWBCrypto,
         size: Int64,
         name: String,
@@ -794,7 +835,7 @@ actor ClipboardChannel {
 
     /// Sends an in-memory body in chunks, zero-padding the final chunk to a
     /// 32-byte multiple.
-    private func sendBodyData(_ connection: NWConnection, crypto: MWBCrypto, body: Data) async throws {
+    private func sendBodyData(_ connection: ClipboardTransport, crypto: MWBCrypto, body: Data) async throws {
         var offset = body.startIndex
         while offset < body.endIndex {
             let end = body.index(offset, offsetBy: Self.chunkSize, limitedBy: body.endIndex) ?? body.endIndex
@@ -813,13 +854,13 @@ actor ClipboardChannel {
     }
 
     /// Reads exactly `count` bytes of ciphertext.
-    private func receiveExactly(_ connection: NWConnection, count: Int) async throws -> Data {
+    private func receiveExactly(_ connection: ClipboardTransport, count: Int) async throws -> Data {
         var buffer = Data()
         buffer.reserveCapacity(count)
         while buffer.count < count {
             guard
                 let chunk = try await connection.receive(
-                    minimumIncompleteLength: count - buffer.count,
+                    minimumIncompleteLength: 1,
                     maximumLength: count - buffer.count),
                 !chunk.isEmpty
             else {
@@ -834,7 +875,7 @@ actor ClipboardChannel {
     /// decrypted in whole 16-byte AES blocks; padding beyond `size` is
     /// discarded, matching the reference receiver's trim-to-size behavior.
     private func receiveBody(
-        _ connection: NWConnection,
+        _ connection: ClipboardTransport,
         crypto: MWBCrypto,
         size: Int64,
         sink: (Data) throws -> Void
@@ -868,7 +909,7 @@ actor ClipboardChannel {
     }
 
     /// Receives a body of `size` plaintext bytes into memory.
-    private func receiveBody(_ connection: NWConnection, crypto: MWBCrypto, size: Int64) async throws -> Data {
+    private func receiveBody(_ connection: ClipboardTransport, crypto: MWBCrypto, size: Int64) async throws -> Data {
         var result = Data()
         result.reserveCapacity(Int(min(size, 32 * 1024 * 1024)))
         try await receiveBody(connection, crypto: crypto, size: size) { chunk in
@@ -885,65 +926,5 @@ actor ClipboardChannel {
         return options
     }
 
-    private static func waitForReady(_ connection: NWConnection) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let flag = ResumeOnce()
-            connection.stateUpdateHandler = { newState in
-                guard !flag.fired else { return }
-                switch newState {
-                case .ready:
-                    flag.fired = true
-                    continuation.resume()
-                case .failed(let error):
-                    flag.fired = true
-                    continuation.resume(throwing: error)
-                case .cancelled:
-                    flag.fired = true
-                    continuation.resume(throwing: ChannelError.cancelled)
-                default:
-                    break
-                }
-            }
-        }
-    }
-}
 
-// MARK: - NWConnection graceful-close extension
-
-extension NWConnection {
-    /// Sends content followed by a FIN, so the data is committed to the wire
-    /// before the connection is cancelled. Cancelling right after a plain
-    /// `send` can discard unacknowledged data; this mirrors the reference's
-    /// `Socket.Close(timeout)` linger semantics.
-    func sendFinal(content: Data) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            send(
-                content: content,
-                contentContext: .finalMessage,
-                isComplete: true,
-                completion: .contentProcessed { error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume()
-                    }
-                })
-        }
-    }
-}
-
-/// Thread-safe one-shot flag for resuming a continuation exactly once from
-/// racing tasks.
-final class OnceFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fired = false
-
-    /// Attempts to fire the flag. Returns true for exactly one caller.
-    func fire() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if fired { return false }
-        fired = true
-        return true
-    }
 }

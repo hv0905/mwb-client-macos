@@ -106,7 +106,7 @@ After the app launches:
 
 ### Clipboard Sync
 
-Enable or disable text and image clipboard sync on the **Clipboard** settings page. Clipboard data is sent over its own encrypted TCP connection.
+Enable or disable text and image clipboard sync on the **Clipboard** settings page. Text and images up to 1 MB use the encrypted input connection; larger payloads and files use a separate encrypted TCP connection. Clipboard listeners recover automatically after transient failures, and interrupted transfers release their connections on sleep or timeout.
 
 ---
 

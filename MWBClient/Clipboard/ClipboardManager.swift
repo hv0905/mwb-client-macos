@@ -55,6 +55,10 @@ actor ClipboardManager {
     // MARK: Polling State
 
     private var pollTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    private let pasteboardName: NSPasteboard.Name
+    private let pollInterval: TimeInterval
+    private var pasteboard: NSPasteboard { NSPasteboard(name: pasteboardName) }
 
     // MARK: Feedback Loop Prevention
 
@@ -65,7 +69,7 @@ actor ClipboardManager {
 
     /// The changeCount we last observed and sent outbound.
     /// Prevents sending the same content twice.
-    private var lastSentChangeCount: Int = 0
+    private(set) var lastSentChangeCount: Int = 0
 
     // MARK: Inbound Accumulation
 
@@ -89,19 +93,26 @@ actor ClipboardManager {
         machineName: String = "",
         syncText: Bool = true,
         syncImages: Bool = true,
-        syncFiles: Bool = true
+        syncFiles: Bool = true,
+        pasteboardName: NSPasteboard.Name = .general,
+        pollInterval: TimeInterval = MWBConstants.clipboardPollInterval
     ) {
         self.machineID = machineID
         self.machineName = machineName
         self.syncText = syncText
         self.syncImages = syncImages
         self.syncFiles = syncFiles
+        self.pasteboardName = pasteboardName
+        self.pollInterval = pollInterval
     }
 
     // MARK: Start / Stop
 
     func start() {
         guard !isConnected else { return }
+        generation &+= 1
+        // Resume sharing future copies without replaying pre-sleep contents.
+        lastSentChangeCount = pasteboard.changeCount
         isConnected = true
         mwbInfo(MWBLog.clipboard, "ClipboardManager starting pasteboard polling")
         startPollLoop()
@@ -109,6 +120,7 @@ actor ClipboardManager {
 
     func stop() {
         mwbInfo(MWBLog.clipboard, "ClipboardManager stopping")
+        generation &+= 1
         pollTask?.cancel()
         pollTask = nil
         isConnected = false
@@ -152,7 +164,7 @@ actor ClipboardManager {
     // MARK: Receive Packets
 
     func handleIncomingPacket(_ packet: MWBPacket) {
-        guard let type = packet.packageType else { return }
+        guard isConnected, !Task.isCancelled, let type = packet.packageType else { return }
 
         switch type {
         case .clipboardText:
@@ -186,7 +198,9 @@ actor ClipboardManager {
             let postAction = ClipboardPostAction(rawValue: packet.dataUInt32(at: 0)) ?? .other
             mwbInfo(MWBLog.clipboard, "Received ClipboardAsk from machine \(packet.src.rawValue) (postAction=\(postAction.wireName)); pushing staged data")
             let channel = self.channel
-            Task {
+            let epoch = generation
+            Task { [weak self] in
+                guard await self?.isCurrent(epoch) == true else { return }
                 await channel?.pushPendingData(postAction: postAction)
             }
 
@@ -227,7 +241,8 @@ actor ClipboardManager {
     // MARK: Write to Pasteboard
 
     private func writeTextToPasteboard(_ decoded: ClipboardCodec.DecodedClipboardText) {
-        let pasteboard = NSPasteboard.general
+        guard isConnected, !Task.isCancelled else { return }
+        let pasteboard = self.pasteboard
         pasteboard.clearContents()
 
         var success = false
@@ -253,7 +268,8 @@ actor ClipboardManager {
             mwbError(MWBLog.clipboard, "Failed to create NSImage from clipboard data")
             return
         }
-        let pasteboard = NSPasteboard.general
+        guard isConnected, !Task.isCancelled else { return }
+        let pasteboard = self.pasteboard
         pasteboard.clearContents()
         let success = pasteboard.writeObjects([image])
         if success {
@@ -266,7 +282,8 @@ actor ClipboardManager {
     /// Writes a received file URL to the pasteboard as a file drop list
     /// (reference sets a FileDropList with the received path).
     func writeFileToPasteboard(_ url: URL) {
-        let pasteboard = NSPasteboard.general
+        guard isConnected, !Task.isCancelled else { return }
+        let pasteboard = self.pasteboard
         pasteboard.clearContents()
         let success = pasteboard.writeObjects([url as NSURL])
         if success {
@@ -280,14 +297,14 @@ actor ClipboardManager {
 
     /// Writes text received over the clipboard channel to the pasteboard.
     func handleChannelText(_ decoded: ClipboardCodec.DecodedClipboardText) {
-        guard syncText else { return }
+        guard isConnected, !Task.isCancelled, syncText else { return }
         mwbInfo(MWBLog.clipboard, "Received channel text (\(decoded.plain?.count ?? 0) chars)")
         writeTextToPasteboard(decoded)
     }
 
     /// Writes an image received over the clipboard channel to the pasteboard.
     func handleChannelImage(_ data: Data) {
-        guard syncImages else { return }
+        guard isConnected, !Task.isCancelled, syncImages else { return }
         mwbInfo(MWBLog.clipboard, "Received channel image (\(data.count) bytes)")
         writeImageToPasteboard(data)
     }
@@ -296,30 +313,36 @@ actor ClipboardManager {
 
     private func startPollLoop() {
         pollTask?.cancel()
+        let epoch = generation
         pollTask = Task { [weak self] in
-            await self?.pollPasteboard()
+            await self?.pollPasteboard(generation: epoch)
         }
     }
 
-    private func pollPasteboard() async {
+    private func pollPasteboard(generation epoch: UInt64) async {
         while !Task.isCancelled {
             do {
                 try await Task.sleep(
-                    nanoseconds: UInt64(MWBConstants.clipboardPollInterval * 1_000_000_000)
+                    nanoseconds: UInt64(pollInterval * 1_000_000_000)
                 )
             } catch {
                 break // Cancelled
             }
 
             guard !Task.isCancelled else { break }
-            guard isConnected else { break }
+            guard isCurrent(epoch) else { break }
 
-            await checkAndSendClipboard()
+            await checkAndSendClipboard(generation: epoch)
         }
     }
 
-    private func checkAndSendClipboard() async {
-        let pasteboard = NSPasteboard.general
+    private func isCurrent(_ epoch: UInt64) -> Bool {
+        isConnected && generation == epoch && !Task.isCancelled
+    }
+
+    private func checkAndSendClipboard(generation epoch: UInt64) async {
+        guard isCurrent(epoch) else { return }
+        let pasteboard = self.pasteboard
         let currentCount = pasteboard.changeCount
 
         // Skip if no change, or if this is a change we ourselves wrote (feedback loop)
@@ -339,11 +362,12 @@ actor ClipboardManager {
             if compressed.count > maxClipboardDataSize {
                 mwbInfo(MWBLog.clipboard, "Staging large text clipboard (\(compressed.count) bytes), sending beat")
                 await channel?.setPendingData(.text(compressed))
-                await sendClipboardBeat()
+                await sendClipboardBeat(generation: epoch)
             } else {
                 mwbInfo(MWBLog.clipboard, "Sending text clipboard (\(contents.text.count) chars)")
-                await sendTextClipboard(text: contents.text, rtf: contents.rtf, html: contents.html, compressed: compressed)
+                await sendTextClipboard(text: contents.text, rtf: contents.rtf, html: contents.html, compressed: compressed, generation: epoch)
             }
+            guard isCurrent(epoch) else { return }
             lastSentChangeCount = currentCount
             return
         }
@@ -352,11 +376,12 @@ actor ClipboardManager {
             if imageData.count > maxClipboardDataSize {
                 mwbInfo(MWBLog.clipboard, "Staging large image clipboard (\(imageData.count) bytes), sending beat")
                 await channel?.setPendingData(.image(imageData))
-                await sendClipboardBeat()
+                await sendClipboardBeat(generation: epoch)
             } else {
                 mwbInfo(MWBLog.clipboard, "Sending image clipboard (\(imageData.count) bytes)")
-                await sendImageClipboard(imageData)
+                await sendImageClipboard(imageData, generation: epoch)
             }
+            guard isCurrent(epoch) else { return }
             lastSentChangeCount = currentCount
             return
         }
@@ -384,7 +409,8 @@ actor ClipboardManager {
 
             // The protocol has no inline file path; files always use the beat.
             mwbInfo(MWBLog.clipboard, "Staging file clipboard \(url.path), sending beat")
-            await sendClipboardBeat()
+            await sendClipboardBeat(generation: epoch)
+            guard isCurrent(epoch) else { return }
             lastSentChangeCount = currentCount
             return
         }
@@ -464,8 +490,8 @@ actor ClipboardManager {
 
     /// Broadcasts a type 69 clipboard beat, announcing that this machine has
     /// large data available on the clipboard channel.
-    private func sendClipboardBeat() async {
-        guard isConnected, let sendPacket else { return }
+    private func sendClipboardBeat(generation epoch: UInt64) async {
+        guard isCurrent(epoch), let sendPacket else { return }
 
         var packet = MWBPacket()
         packet.type = PackageType.clipboard.rawValue
@@ -480,9 +506,10 @@ actor ClipboardManager {
         text: String,
         rtf: String?,
         html: String?,
-        compressed: Data
+        compressed: Data,
+        generation epoch: UInt64
     ) async {
-        guard isConnected, let sendPacket else { return }
+        guard isCurrent(epoch), let sendPacket else { return }
 
         // Keep the staged copy in sync so a later pull can serve the same data.
         await channel?.setPendingData(.text(compressed))
@@ -490,6 +517,7 @@ actor ClipboardManager {
         let packets = ClipboardCodec.encodeText(text, rtf: rtf, html: html)
         mwbDebug(MWBLog.clipboard, "Sending text clipboard in \(packets.count) packets")
         for packet in packets {
+            guard isCurrent(epoch) else { return }
             var mutablePacket = packet
             mutablePacket.src = machineID
             mutablePacket.des = MWBConstants.broadcastDestination
@@ -497,8 +525,8 @@ actor ClipboardManager {
         }
     }
 
-    private func sendImageClipboard(_ data: Data) async {
-        guard isConnected, let sendPacket else { return }
+    private func sendImageClipboard(_ data: Data, generation epoch: UInt64) async {
+        guard isCurrent(epoch), let sendPacket else { return }
 
         // Keep the staged copy in sync so a later pull can serve the same data.
         await channel?.setPendingData(.image(data))
@@ -506,6 +534,7 @@ actor ClipboardManager {
         let packets = ClipboardCodec.encodeImage(data)
         mwbDebug(MWBLog.clipboard, "Sending image clipboard in \(packets.count) packets")
         for packet in packets {
+            guard isCurrent(epoch) else { return }
             var mutablePacket = packet
             mutablePacket.src = machineID
             mutablePacket.des = MWBConstants.broadcastDestination

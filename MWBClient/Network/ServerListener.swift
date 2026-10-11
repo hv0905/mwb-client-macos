@@ -28,6 +28,8 @@ actor ServerListener {
     // MARK: Listener
 
     private var listener: NWListener?
+    private var listenerID: UUID?
+    private var acceptedConnections: [UInt32: NWConnection] = [:]
     private var connectionTasks: [UInt32: Task<Void, Never>] = [:]
     private var connections: [UInt32: (NWConnection, MWBCrypto, UInt32)] = [:]
     private let dedup: SharedPackageDeduplicator
@@ -80,6 +82,9 @@ actor ServerListener {
 
     func start() async {
         guard !isListening else { return }
+        listenerID = nil
+        listener?.cancel()
+        listener = nil
 
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             mwbError(MWBLog.network,"ServerListener: invalid port \(self.port)")
@@ -97,16 +102,19 @@ actor ServerListener {
         }
 
         guard let listener else { return }
+        let id = UUID()
+        listenerID = id
 
         listener.stateUpdateHandler = { [weak self] newState in
             Task { [weak self] in
-                await self?.handleListenerState(newState)
+                await self?.handleListenerState(newState, listenerID: id)
             }
         }
 
         listener.newConnectionHandler = { [weak self] connection in
             Task { [weak self] in
-                await self?.handleNewConnection(connection)
+                guard let self else { connection.cancel(); return }
+                await self.handleNewConnection(connection, listenerID: id)
             }
         }
 
@@ -118,9 +126,10 @@ actor ServerListener {
     func stop() {
         mwbInfo(MWBLog.network,"ServerListener stopping")
         let tasks = connectionTasks.values
-        let conns = connections.values.map { $0.0 }
+        let conns = Array(acceptedConnections.values)
         connectionTasks.removeAll()
         connections.removeAll()
+        acceptedConnections.removeAll()
 
         for task in tasks {
             task.cancel()
@@ -129,6 +138,7 @@ actor ServerListener {
             conn.cancel()
         }
 
+        listenerID = nil
         listener?.cancel()
         listener = nil
         isListening = false
@@ -137,7 +147,8 @@ actor ServerListener {
 
     // MARK: Listener State
 
-    private func handleListenerState(_ state: NWListener.State) {
+    private func handleListenerState(_ state: NWListener.State, listenerID id: UUID) {
+        guard listenerID == id else { return }
         switch state {
         case .ready:
             isListening = true
@@ -155,24 +166,23 @@ actor ServerListener {
 
     // MARK: New Connection
 
-    private func handleNewConnection(_ connection: NWConnection) {
+    private func handleNewConnection(_ connection: NWConnection, listenerID id: UUID) async {
+        guard listenerID == id, !Task.isCancelled else { connection.cancel(); return }
+        let taskID = UInt32.random(in: 1..<UInt32.max)
+        acceptedConnections[taskID] = connection
         let remoteEndpoint = connection.endpoint
-        mwbInfo(MWBLog.network,"ServerListener: new connection from \(String(describing: remoteEndpoint))")
-        
-        Task { [weak self] in
-            guard let self else { return }
-            
-            if await !validateEndpoint(remoteEndpoint) {
-                mwbWarning(MWBLog.network,"ServerListener: connection from \(String(describing: remoteEndpoint)) rejected by security policy")
-                connection.cancel()
-                return
+        mwbInfo(MWBLog.network, "ServerListener: new connection from \(String(describing: remoteEndpoint))")
+        let allowed = await validateEndpoint(remoteEndpoint)
+        guard allowed, listenerID == id, acceptedConnections[taskID] != nil, !Task.isCancelled else {
+            if !allowed {
+                mwbWarning(MWBLog.network, "ServerListener: connection rejected by security policy")
             }
-            
-            connection.start(queue: .global(qos: .userInitiated))
-
-            let tempID = UInt32.random(in: 1..<UInt32.max)
-            await self.addConnection(connection, taskID: tempID)
+            acceptedConnections.removeValue(forKey: taskID)
+            connection.cancel()
+            return
         }
+        connection.start(queue: .global(qos: .userInitiated))
+        addConnection(connection, taskID: taskID)
     }
 
     private func addConnection(_ connection: NWConnection, taskID: UInt32) {
@@ -329,9 +339,11 @@ actor ServerListener {
     }
 
     private func connectionDidClose(taskID: UInt32) {
-        activeConnectionCount = max(0, activeConnectionCount - 1)
-        connectionTasks.removeValue(forKey: taskID)
+        if connectionTasks.removeValue(forKey: taskID) != nil {
+            activeConnectionCount = max(0, activeConnectionCount - 1)
+        }
         connections.removeValue(forKey: taskID)
+        acceptedConnections.removeValue(forKey: taskID)
     }
 
     // MARK: Noise Exchange (Outbound — same order as NetworkManager)
@@ -471,7 +483,8 @@ actor ServerListener {
                     continue
                 }
 
-                dispatchPacket(packet)
+                guard !Task.isCancelled else { break }
+                await dispatchPacket(packet)
 
             } catch {
                 mwbError(MWBLog.network,"ServerListener receive pump error: \(error.localizedDescription)")
@@ -602,7 +615,7 @@ actor ServerListener {
     // MARK: Packet Dispatch
 
     /// Dispatch regular (non-special) packets to registered callbacks.
-    private func dispatchPacket(_ packet: MWBPacket) {
+    private func dispatchPacket(_ packet: MWBPacket) async {
         guard let type = packet.packageType else { return }
 
         if dedup.isDuplicate(type: type, id: packet.id) {
@@ -643,7 +656,7 @@ actor ServerListener {
 
         case .clipboard, .clipboardText, .clipboardImage, .clipboardDataEnd,
              .clipboardAsk, .clipboardPush:
-            onClipboard?(packet)
+            await onClipboard?(packet)
 
         case .explorerDragDrop, .clipboardDragDrop, .clipboardDragDropEnd,
              .clipboardDragDropOperation, .machineSwitched, .hideMouse:

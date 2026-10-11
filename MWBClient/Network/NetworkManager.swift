@@ -538,7 +538,8 @@ actor NetworkManager {
                     continue
                 }
 
-                dispatchPacket(packet)
+                guard !Task.isCancelled else { break }
+                await dispatchPacket(packet)
                 mwbDebug(MWBLog.network, "Receive pump: got packet type=\(packet.type) src=\(packet.src) des=\(packet.des)")
 
             } catch {
@@ -556,7 +557,7 @@ actor NetworkManager {
 
     // MARK: Packet Dispatch
 
-    private func dispatchPacket(_ packet: MWBPacket) {
+    private func dispatchPacket(_ packet: MWBPacket) async {
         guard let type = packet.packageType else { return }
 
         // Learn the peer's machine ID from any inbound packet (heartbeats
@@ -633,7 +634,7 @@ actor NetworkManager {
 
         case .clipboard, .clipboardText, .clipboardImage, .clipboardDataEnd,
              .clipboardAsk, .clipboardPush:
-            onClipboard?(packet)
+            await onClipboard?(packet)
 
         case .explorerDragDrop, .clipboardDragDrop, .clipboardDragDropEnd,
              .clipboardDragDropOperation, .machineSwitched, .hideMouse:
