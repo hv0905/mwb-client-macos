@@ -8,24 +8,35 @@ on:
         branches:
             - main
 
+permissions:
+    contents: read
+
 jobs:
-    test:
-        runs-on: macos-latest
+    build:
+        runs-on: macos-26
 
         steps:
             - name: Checkout Code
-              uses: actions/checkout@v4
-
-            - name: Setup Xcode
-              uses: maxim-lobanov/setup-xcode@v1
+              uses: actions/checkout@v6
               with:
-                  xcode-version: latest-stable
+                  persist-credentials: false
 
-            - name: Install dependencies
-              run: |
-                  brew install xcodegen
-                  xcodegen generate
+            - name: Install XcodeGen
+              run: brew install xcodegen
+
+            - name: Generate Xcode Project
+              run: make generate
 
             - name: Run Tests
-              run: |
-                  xcodebuild test -project MWBClient.xcodeproj -scheme MWBClientTests -destination 'platform=macOS'
+              run: make test
+
+            - name: Build and Package
+              run: make package
+
+            - name: Upload DMG
+              uses: actions/upload-artifact@v7
+              with:
+                  name: MWBClient-macOS
+                  path: build/MWBClient.dmg
+                  if-no-files-found: error
+                  compression-level: 0

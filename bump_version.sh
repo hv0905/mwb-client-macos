@@ -1,77 +1,72 @@
 #!/bin/bash
 
-# Default values
-FORCE=0
-GPG_CONFIG_OFF=""
+set -euo pipefail
 
-# Parse arguments
-while [[ "$#" -gt 0 ]]; do
-  case $1 in
-    -f)
-      FORCE=1
-      shift
-      ;;
-    --no-gpg-sign)
-      GPG_CONFIG_OFF="-c commit.gpgSign=false -c tag.gpgSign=false"
-      shift
-      ;;
-    -*)
-      echo "Invalid option: $1" >&2
-      exit 1
-      ;;
-    *)
-      NEW_VERSION=$1
-      shift
-      ;;
-  esac
+usage() {
+    printf 'Usage: ./bump_version.sh [-f] [--no-gpg-sign] <major.minor.patch>\n' >&2
+    exit 1
+}
+
+force=0
+git_command=(git)
+version=""
+
+for argument in "$@"; do
+    case "$argument" in
+        -f) force=1 ;;
+        --no-gpg-sign) git_command+=(-c commit.gpgSign=false -c tag.gpgSign=false) ;;
+        -*) usage ;;
+        *)
+            [[ -z "$version" ]] || usage
+            version="$argument"
+            ;;
+    esac
 done
 
-if [ -z "$NEW_VERSION" ]; then
-    echo "Usage: ./bump_version.sh [-f] [--no-gpg-sign] <new_version_string>"
-    echo "Example: ./bump_version.sh --no-gpg-sign b1.0.1"
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || usage
+tag="v$version"
+cd "$(dirname "$0")"
+
+if git show-ref --verify --quiet "refs/tags/$tag"; then
+    printf 'Tag %s already exists.\n' "$tag" >&2
     exit 1
 fi
 
-# Check for uncommitted files
-if ! git diff-index --quiet HEAD --; then
-    if [ "$FORCE" -eq 0 ]; then
-        echo "Error: There are uncommitted changes in the repository."
-        echo "Please commit your changes first, or use the -f flag to force version bumping and tagging."
-        exit 1
-    else
-        echo "Warning: Uncommitted changes detected, but proceeding due to -f flag."
-    fi
-fi
-
-# Update the version in project.yml
-# We match MARKETING_VERSION: "..." and replace the string inside quotes
-sed -i '' -E "s/MARKETING_VERSION: \".*\"/MARKETING_VERSION: \"$NEW_VERSION\"/" project.yml
-
-# Re-generate Xcode project just to be sure (optional but good practice)
-if command -v xcodegen &> /dev/null; then
-    xcodegen generate
-fi
-
-# Run tests to ensure everything is good before tagging
-echo "Running tests to verify the build..."
-if ! xcodebuild test -project MWBClient.xcodeproj -scheme MWBClientTests -destination 'platform=macOS'; then
-    echo "Error: Tests failed! Fixing issues is required before bumping version and tagging."
-    # Revert project.yml change if tests fail
-    git checkout project.yml
+status=$(git status --porcelain)
+if [[ -n "$status" && "$force" -eq 0 ]]; then
+    printf 'Commit or stash local changes first. Use -f to allow changes outside the build inputs.\n' >&2
     exit 1
 fi
 
-# Commit the changes
-git add project.yml
-if [ -d "MWBClient.xcodeproj" ]; then
-    git add MWBClient.xcodeproj
+version_files=(project.yml MWBClient.xcodeproj MWBClient/App/Info.plist MWBClient/App/MWBClient.entitlements)
+build_status=$(git status --porcelain -- "${version_files[@]}" Makefile MWBClient MWBClientTests)
+if [[ -n "$build_status" ]]; then
+    printf 'Commit or stash changes to the project, app, tests, and Makefile before bumping the version.\n' >&2
+    exit 1
 fi
 
-git $GPG_CONFIG_OFF commit -m "Bump version to $NEW_VERSION"
+build=$(awk -F '"' '/^[[:space:]]+CURRENT_PROJECT_VERSION:/ { print $2 }' project.yml)
+current=$(awk -F '"' '/^[[:space:]]+MARKETING_VERSION:/ { print $2 }' project.yml)
+if [[ ! "$build" =~ ^[0-9]+$ || -z "$current" ]]; then
+    printf 'Unable to read the current version and numeric build number from project.yml.\n' >&2
+    exit 1
+fi
+if [[ "$version" == "$current" ]]; then
+    printf 'The app is already at version %s.\n' "$version" >&2
+    exit 1
+fi
 
-# Create a git tag
-# Using config override to bypass GPG signing if your FIDO2 card is missing, Meowster!
-git $GPG_CONFIG_OFF tag -a "$NEW_VERSION" -m "Release $NEW_VERSION"
+sed -i '' -E \
+    -e "s/^([[:space:]]+MARKETING_VERSION: )\"[^\"]+\"/\1\"$version\"/" \
+    -e "s/^([[:space:]]+CURRENT_PROJECT_VERSION: )\"[0-9]+\"/\1\"$((10#$build + 1))\"/" \
+    project.yml
 
-echo "Version bumped to $NEW_VERSION"
-echo "Commit created and tagged. You can now run 'git push origin main' and 'git push --tags'."
+make generate
+if ! make test; then
+    printf 'Tests failed. Review the version changes in git diff before retrying.\n' >&2
+    exit 1
+fi
+
+"${git_command[@]}" commit --only -m "Bump version to $version" -- "${version_files[@]}"
+"${git_command[@]}" tag -a "$tag" -m "Release $tag"
+printf 'Created the version commit and %s. Push the tag after CI passes on main.\n' "$tag"

@@ -57,13 +57,7 @@ struct ConnectionView: View {
         HStack(spacing: 0) {
           Text("If you found a bug or have any suggestions, ")
             .foregroundStyle(.secondary)
-          Button {
-            if let url = URL(string: "https://github.com/Somiona/mwb-client-macos/issues/new") {
-              NSWorkspace.shared.open(url)
-            }
-          } label: {
-            Text("Report an Issue")
-          }
+          Link("Report an Issue", destination: VersionChecker.repositoryURL.appending(path: "issues/new"))
           .buttonStyle(.plain)
           .foregroundStyle(.blue)
           Text(" on GitHub.")
