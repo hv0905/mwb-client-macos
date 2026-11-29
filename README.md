@@ -2,15 +2,19 @@
 
 A native macOS client that connects your Mac to a Windows machine running [Mouse Without Borders](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders) (part of Microsoft PowerToys). Share a single mouse and keyboard across both machines over your local network.
 
+EdgeNeko maintains this fork of [Somiona's original MWB Client for macOS](https://github.com/Somiona/mwb-client-macos).
+
 > **Disclaimer:** This project is independent and is not affiliated with or endorsed by Microsoft. It interoperates with the PowerToys Mouse Without Borders protocol by studying the published open-source implementation at [microsoft/PowerToys](https://github.com/microsoft/PowerToys).
 
 ---
 
 ## Status
 
-This project is in early development.  See [Known Issues](#known-issues) for current limitations.
+Contributions and bug reports are welcome. See [Known Issues](#known-issues) for current limitations, or [open an issue](https://github.com/hv0905/mwb-client-macos/issues/new).
 
-Contributions and bug reports are welcome. If you run into issues, please [open an issue](../../issues/new).
+## Installation
+
+Download `MWBClient.dmg` from [GitHub Releases](https://github.com/hv0905/mwb-client-macos/releases). Open the disk image and drag **MWBClient** into **Applications**. The app supports Apple silicon and Intel Macs running macOS 14 (Sonoma) or later.
 
 ---
 
@@ -39,11 +43,10 @@ MWBClient/
 ├── Protocol/               # MWB packet format, constants, handshake
 ├── Crypto/                 # AES-256-CBC encryption
 ├── Persistence/            # UserDefaults-backed settings
-├── UI/                     # Tray menu and settings window (5 pages)
+├── UI/                     # Menu bar and settings
 ├── Utils/                  # Logger, screen info, helpers
 └── Resources/              # Asset catalog
-MWBClientTests/             # Unit tests
-InputTestHarness/           # Standalone input debugging app
+MWBClientTests/             # Unit and integration tests
 ```
 
 ---
@@ -66,11 +69,15 @@ brew install xcodegen
 ## Building
 
 ```bash
-# Generate the Xcode project (run after cloning or when project.yml changes)
+# Generate the Xcode project after cloning or changing the project structure
 make generate
 
-# Build
+# Build and test
 make build
+make test
+
+# Build a universal Release app and create build/MWBClient.dmg
+make package
 
 # Build and launch
 make run
@@ -78,19 +85,26 @@ make run
 
 Or open `MWBClient.xcodeproj` in Xcode directly and hit Cmd+R.
 
+### Releasing
+
+GitHub Actions runs the tests and uploads a DMG artifact on pull requests and pushes to `main`. Pushing a `vMAJOR.MINOR.PATCH` tag runs the same checks and publishes the DMG to GitHub Releases when the tag matches the app version.
+
+To publish `v1.2.0`, tag the release commit on `main` after CI passes.
+
+```bash
+git tag -a v1.2.0 -m "Release v1.2.0"
+git push origin v1.2.0
+```
+
+For future releases, run `./bump_version.sh 1.2.1` on an up-to-date `main` to update the app version and build number, run the tests, and create a local commit and tag. Push the version commit, then push its tag once CI passes.
+
 ---
 
 ## Usage
 
 ### First Launch
 
-Since MWBClient is not signed with an Apple Developer certificate, macOS will block it on first launch and prompt you to move it to the Trash. To bypass this:
-
-1. **Right-click** (or Control-click) the `MWBClient.app` and choose **Open**.
-2. A dialog will appear saying the app is from an unidentified developer — click **Open** again.
-3. macOS will remember your choice and launch normally from now on.
-
-> **Alternative:** Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the "MWBClient was blocked" message.
+The release app uses ad hoc signing. If macOS blocks it when you first open it from **Applications**, go to **System Settings → Privacy & Security**, click **Open Anyway** for MWBClient, and confirm.
 
 After the app launches:
 
@@ -100,7 +114,7 @@ After the app launches:
 
 ### Connecting
 
-- Click the menu bar icon and select **Connect**, or enable **Auto-connect** in General settings to connect on launch.
+- Click the menu bar icon and select **Connect**, or enable **Auto-connect on launch** in Connection settings.
 - Once connected, move your cursor to the configured screen edge to cross over to the Windows machine.
 - Move the cursor back to the Mac's screen edge to return.
 
@@ -129,4 +143,4 @@ Enable or disable text and image clipboard sync on the **Clipboard** settings pa
 
 ## License
 
-This project is provided as-is. See [LICENSE](LICENSE) for details.
+MWB Client is available under the [MIT License](LICENSE). Copyright © 2026 Somiona.

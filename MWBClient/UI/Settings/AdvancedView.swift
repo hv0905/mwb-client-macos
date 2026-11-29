@@ -50,7 +50,13 @@ struct AdvancedView: View {
           }
         }
         HStack {
-          Text("Author")
+          Text("Maintainer")
+          Spacer()
+          Text("EdgeNeko")
+            .foregroundStyle(.secondary)
+        }
+        HStack {
+          Text("Original author")
           Spacer()
           Text("Somiona")
             .foregroundStyle(.secondary)
@@ -58,13 +64,7 @@ struct AdvancedView: View {
         HStack {
           Text("GitHub")
           Spacer()
-          Button {
-            if let url = URL(string: "https://github.com/Somiona/mwb-client-macos") {
-              NSWorkspace.shared.open(url)
-            }
-          } label: {
-            Text("github.com/Somiona/mwb-client-macos")
-          }
+          Link("github.com/\(VersionChecker.repository)", destination: VersionChecker.repositoryURL)
           .buttonStyle(.plain)
           .foregroundStyle(.blue)
         }
